@@ -252,7 +252,28 @@ parser.add_argument(
     required=True,
     type=str,
 )
+parser.add_argument(
+    "--lcb_version",
+    default="v5",
+    type=str,
+    choices=["v5", "v6"],
+    help="LiveCodeBench version: v5 (2024-08-01 ~ 2025-02-01) or v6 (2025-02-01 ~)"
+)
+parser.add_argument(
+    "--num_workers",
+    default=128,
+    type=int,
+    help="Number of parallel CPU workers for evaluation (default: 128)"
+)
 args = parser.parse_args()
+
+# 版本配置
+# v5: test1-test5.jsonl (2024-08-01 ~ 2025-02-01)
+# v6: test6.jsonl only (2025-02-01 ~ 最新)
+LCB_VERSION_CONFIG = {
+    "v5": {"release_version": "release_v5", "start_date": "2024-08-01", "end_date": "2025-02-01"},
+    "v6": {"release_version": "release_v6", "start_date": "2025-02-01", "end_date": None},
+}
 
 
 def extract_answer(model_solution):
@@ -269,9 +290,17 @@ if __name__ == "__main__":
 
     parquet_file = args.eval_file
     csv_path = parquet_file + '.pass.lcb.csv'
-
+    print(f"Evaluating {parquet_file}...")
+    print(f"CSV path: {csv_path}")
+    
     if not os.path.exists(csv_path):
-        lcb_dataset = load_code_generation_dataset(release_version="release_v5", start_date = "2024-08-01", end_date = "2025-02-01")
+        version_config = LCB_VERSION_CONFIG[args.lcb_version]
+        print(f"Using LCB version: {args.lcb_version}, config: {version_config}")
+        lcb_dataset = load_code_generation_dataset(
+            release_version=version_config["release_version"],
+            start_date=version_config["start_date"],
+            end_date=version_config["end_date"]
+        )
         
         dataframe = pl.read_parquet(parquet_file)
 
@@ -295,10 +324,22 @@ if __name__ == "__main__":
 
         eval_samples = [instance.get_evaluation_sample() for instance in lcb_dataset]
         generations = []
+        matched_count = 0
+        unmatched_questions = []
         for i in range(len(lcb_dataset)):
+            found = False
             for prompt in prompt2responses:
                 if lcb_dataset[i].question_content in prompt:
                     generations.append(prompt2responses[prompt])
+                    matched_count += 1
+                    found = True
+                    break  # 找到匹配后跳出，避免重复匹配
+            if not found:
+                unmatched_questions.append(lcb_dataset[i].question_title)
+        
+        print(f"Matched {matched_count}/{len(lcb_dataset)} questions")
+        if unmatched_questions:
+            print(f"Unmatched questions: {unmatched_questions[:5]}...")  # 只显示前5个
 
         for responses in generations:
             assert len(responses) == len(generations[0]), (len(responses), len(generations[0]))
@@ -306,12 +347,13 @@ if __name__ == "__main__":
         metrics = codegen_metrics(
             eval_samples,
             generations,
-            k_list=[1, 8],
-            num_process_evaluate=64,
+            k_list=[1, 4, 8],
+            num_process_evaluate=args.num_workers,
             timeout=120,
         )
 
         pass_at_1 = metrics[0]["pass@1"]
+        pass_at_4 = metrics[0]["pass@4"]
         pass_at_n = metrics[0]["pass@8"]
 
         # Save metrics to CSV
@@ -320,6 +362,7 @@ if __name__ == "__main__":
             'parquet_file': parquet_file,
             'dataset': dataset_name,
             'pass@1': pass_at_1,
+            'pass@4': pass_at_4,
             'pass@8': pass_at_n
         }
         file_exists = os.path.isfile(csv_path)
@@ -331,10 +374,15 @@ if __name__ == "__main__":
     else:
         pass_score = pd.read_csv(csv_path)
         pass_at_1 = pass_score['pass@1'][0]
+        pass_at_4 = pass_score.get('pass@4', [None])[0]  # 兼容旧 CSV
         pass_at_n = pass_score['pass@8'][0]
 
     wandb.init(project=args.project_name, name=args.experiment_name, id=args.experiment_name, resume="allow", allow_val_change=True)
     wandb.define_metric("val/livecodebench/pass@1", step_metric="global_step")
+    wandb.define_metric("val/livecodebench/pass@4", step_metric="global_step")
     wandb.define_metric("val/livecodebench/pass@8", step_metric="global_step")
-    wandb.log({"val/livecodebench/pass@1": pass_at_1, "val/livecodebench/pass@8": pass_at_n, "global_step": args.global_step})
+    log_data = {"val/livecodebench/pass@1": pass_at_1, "val/livecodebench/pass@8": pass_at_n, "global_step": args.global_step}
+    if pass_at_4 is not None:
+        log_data["val/livecodebench/pass@4"] = pass_at_4
+    wandb.log(log_data)
     wandb.finish(exit_code=0)

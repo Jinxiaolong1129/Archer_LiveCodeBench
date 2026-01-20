@@ -278,7 +278,7 @@ if __name__ == "__main__":
         eval_samples,
         generations,
         k_list=[1, 16],
-        num_process_evaluate=64,
+        num_process_evaluate=128,
         timeout=120,
     )   
 

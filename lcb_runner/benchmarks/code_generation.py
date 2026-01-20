@@ -5,8 +5,9 @@ import base64
 from enum import Enum
 from datetime import datetime
 from dataclasses import dataclass
-
+import time
 from datasets import load_dataset
+from huggingface_hub import hf_hub_download
 
 
 class Platform(Enum):
@@ -121,9 +122,82 @@ class CodeGenerationProblem:
         }
 
 
+# ============== Fallback: hf_hub_download ==============
+
+RELEASE_FILES = {
+    "release_v1": ["test1.jsonl"],
+    "release_v2": ["test1.jsonl", "test2.jsonl"],
+    "release_v3": ["test1.jsonl", "test2.jsonl", "test3.jsonl"],
+    "release_v4": ["test1.jsonl", "test2.jsonl", "test3.jsonl", "test4.jsonl"],
+    "release_v5": ["test1.jsonl", "test2.jsonl", "test3.jsonl", "test4.jsonl", "test5.jsonl"],
+    "release_v6": ["test6.jsonl"],  # v6 只需要 test6.jsonl (2025年后数据)
+}
+
+
+def _load_via_hf_hub_download(repo_id: str, release_version: str) -> list[dict]:
+    """Fallback: 使用 hf_hub_download 下载 jsonl 文件"""
+    files = RELEASE_FILES.get(release_version, ["test1.jsonl"])
+    print(f"Fallback: Downloading {files} from {repo_id} via hf_hub_download...")
+    
+    # 尝试不同的 revision（分支名）
+    revisions_to_try = [release_version, "main", "release_latest"]
+    
+    all_data = []
+    for filename in files:
+        downloaded = False
+        for revision in revisions_to_try:
+            try:
+                print(f"  Trying {filename} with revision={revision}...")
+                path = hf_hub_download(repo_id=repo_id, repo_type="dataset", filename=filename, revision=revision)
+                with open(path, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        if line.strip():
+                            all_data.append(json.loads(line))
+                downloaded = True
+                print(f"  Successfully downloaded {filename} from revision={revision}")
+                break
+            except Exception as e:
+                print(f"  Failed {filename} with revision={revision}: {e}")
+                continue
+        if not downloaded:
+            print(f"  Warning: Could not download {filename} from any revision")
+    return all_data
+
+
 def load_code_generation_dataset(release_version="release_v1", start_date=None, end_date=None) -> list[CodeGenerationProblem]:
-    dataset = load_dataset("livecodebench/code_generation_lite", split="test", version_tag=release_version, trust_remote_code=True)
-    dataset = [CodeGenerationProblem(**p) for p in dataset]  # type: ignore
+    repo_id = "livecodebench/code_generation_lite"
+    dataset = None
+    
+    # 尝试多种配置名（缓存里的配置名可能与请求的不同）
+    configs_to_try = [
+        {"name": "release_latest", "version_tag": release_version},
+        {"version_tag": release_version},
+        {"name": release_version},
+        {},
+    ]
+    
+    for config in configs_to_try:
+        try:
+            print(f"Trying load_dataset with config: {config}")
+            dataset = load_dataset(repo_id, split="test", trust_remote_code=True, **config)
+            dataset = [CodeGenerationProblem(**p) for p in dataset]  # type: ignore
+            print(f"Successfully loaded with config: {config}")
+            break
+        except Exception as e:
+            print(f"Failed with config {config}: {e}")
+            continue
+    
+    # 如果所有配置都失败，尝试 hf_hub_download
+    if dataset is None:
+        print(f"All load_dataset attempts failed, trying hf_hub_download fallback...")
+        raw_data = _load_via_hf_hub_download(repo_id, release_version)
+        start_time = time.time()
+        dataset = [CodeGenerationProblem(**p) for p in raw_data]
+        end_time = time.time()
+        print(f"hf_hub_download time taken: {end_time - start_time} seconds")
+    
+    print(f"Filtering problems...")
+    start_time = time.time()
     if start_date is not None:
         p_start_date = datetime.strptime(start_date, "%Y-%m-%d")
         dataset = [e for e in dataset if p_start_date <= e.contest_date]
@@ -133,12 +207,23 @@ def load_code_generation_dataset(release_version="release_v1", start_date=None, 
         dataset = [e for e in dataset if e.contest_date <= p_end_date]
 
     print(f"Loaded {len(dataset)} problems")
+    end_time = time.time()
+    print(f"Loaded {len(dataset)} problems in {end_time - start_time} seconds")
+    
     return dataset
 
 
 def load_code_generation_dataset_not_fast(release_version="release_v1") -> list[CodeGenerationProblem]:
-    dataset = load_dataset("livecodebench/code_generation", split="test")
-    dataset = [CodeGenerationProblem(**p) for p in dataset]  # type: ignore
+    repo_id = "livecodebench/code_generation"
+    
+    try:
+        dataset = load_dataset(repo_id, split="test")
+        dataset = [CodeGenerationProblem(**p) for p in dataset]  # type: ignore
+    except Exception as e:
+        print(f"load_dataset failed: {e}")
+        raw_data = _load_via_hf_hub_download(repo_id, release_version)
+        dataset = [CodeGenerationProblem(**p) for p in raw_data]
+    
     print(f"Loaded {len(dataset)} problems")
     return dataset
 
